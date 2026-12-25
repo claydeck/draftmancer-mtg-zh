@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Draftmancer MTG 中文卡图与文本替换 (MTGCH)
 // @namespace    https://github.com/claydeck/draftmancer-mtg-zh
-// @version      1.0.0
-// @description  通过 MTGCH (大学院废墟) v2 批量 API 将 draftmancer.com 上的万智牌卡图与 Alt 规则文本弹窗替换为简体中文（补全官方停印中文后的所有新系列）；支持双面牌、翻转牌、衍生品/关联卡、异画自动回退与 IndexedDB 本地缓存。
+// @version      1.1.0
+// @description  通过 MTGCH (大学院废墟) v2 批量 API 将 draftmancer.com 上的万智牌卡图与 Alt 规则文本弹窗替换为简体中文，并在请求前拦截预加载、全量切换至 MTGCH 图床（解决中国大陆直连 Scryfall 导致卡图加载不出来的问题）。
 // @author       claydeck
 // @license      MIT
 // @homepageURL  https://github.com/claydeck/draftmancer-mtg-zh
@@ -13,7 +13,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @run-at       document-idle
+// @grant        unsafeWindow
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -22,12 +23,14 @@
   // =========================================================================
   // 1. Constants & Settings
   // =========================================================================
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
   const API_BASE = 'https://mtgch.com/api/v2';
-  const DB_NAME = 'draftmancer_mtgch_zhs_cache_v2';
+  const DB_NAME = 'draftmancer_mtgch_zhs_cache_v3';
   const DB_STORE = 'cards';
 
   const CACHE_TTL_OK_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for valid entries
-  const CACHE_TTL_EMPTY_MS = 3 * 24 * 60 * 60 * 1000; // 3 days for cards without Chinese data
+  const CACHE_TTL_EMPTY_MS = 3 * 24 * 60 * 60 * 1000; // 3 days for cards without MTGCH data
 
   // Batch & Rate limit config:
   // A booster pack has ~14-15 cards -> 1 single batch request (~200ms) per pack!
@@ -51,8 +54,9 @@
     enabled: true,
     translateAltText: true,
     allowFallback: true,
+    mirrorFallback: true, // Intercept cards.scryfall.io preloads & fallback to images.mtgch.com/sf/ for mainland China
     quality: 'auto', // 'auto' | 'large'
-    backquotePeek: true, // Hold ` (Backquote) to temporarily peek original image (does not conflict with Alt!)
+    backquotePeek: true, // Hold ` (Backquote) to temporarily peek English card (does not conflict with Alt!)
   };
 
   function loadSettings() {
@@ -79,7 +83,157 @@
   const settings = loadSettings();
 
   // =========================================================================
-  // 2. IndexedDB + Memory Cache Layer
+  // 2. Native Image Hook (document-start) to Intercept vue-clazy-load Preloads
+  // =========================================================================
+  const imgSrcDesc = Object.getOwnPropertyDescriptor(pageWin.HTMLImageElement.prototype, 'src');
+  const origImgSrcSet = imgSrcDesc && imgSrcDesc.set ? imgSrcDesc.set : null;
+  const origImgSrcGet = imgSrcDesc && imgSrcDesc.get ? imgSrcDesc.get : null;
+  const origSetAttribute = pageWin.Element.prototype.setAttribute;
+
+  // Track detached `new Image()` preloaders (used by vue-clazy-load) waiting on MTGCH batch lookup
+  const pendingImgsById = new Map(); // scryfallId -> Set<HTMLImageElement>
+
+  function setRawImgSrc(img, url) {
+    try {
+      if (origImgSrcSet) {
+        origImgSrcSet.call(img, url);
+        return;
+      }
+      if (origSetAttribute) {
+        origSetAttribute.call(img, 'src', url);
+        return;
+      }
+    } catch (_) {
+      // fallback
+    }
+    img.src = url;
+  }
+
+  function getRawImgSrc(img) {
+    if (origImgSrcGet) {
+      try {
+        return origImgSrcGet.call(img) || '';
+      } catch (_) {
+        // ignore
+      }
+    }
+    return img.getAttribute('src') || img.src || '';
+  }
+
+  function trackPendingImg(id, img) {
+    let set = pendingImgsById.get(id);
+    if (!set) {
+      set = new Set();
+      pendingImgsById.set(id, set);
+    }
+    set.add(img);
+  }
+
+  function releasePendingImagesToOriginal(id) {
+    const set = pendingImgsById.get(id);
+    if (!set) return;
+    pendingImgsById.delete(id);
+    for (const img of set) {
+      if (img.dataset.mtgchCardId !== id) continue;
+      const orig = img.dataset.mtgchOrigSrc;
+      if (orig && getRawImgSrc(img) !== orig) {
+        setRawImgSrc(img, orig);
+      }
+    }
+  }
+
+  function installImageInterceptors() {
+    try {
+      if (origImgSrcSet && origImgSrcGet) {
+        Object.defineProperty(pageWin.HTMLImageElement.prototype, 'src', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return origImgSrcGet.call(this);
+          },
+          set(val) {
+            if (handleInterceptedImgSrc(this, val)) return;
+            origImgSrcSet.call(this, val);
+          },
+        });
+      }
+
+      if (origSetAttribute) {
+        pageWin.Element.prototype.setAttribute = function (name, val) {
+          if (this && this.tagName === 'IMG' && typeof name === 'string' && name.toLowerCase() === 'src') {
+            if (handleInterceptedImgSrc(this, val)) return;
+          }
+          return origSetAttribute.call(this, name, val);
+        };
+      }
+    } catch (err) {
+      console.warn('[Draftmancer MTGCH] Failed to install early src interceptor, falling back to DOM observer:', err);
+    }
+  }
+
+  function shouldInterceptNetwork() {
+    return settings.enabled || settings.mirrorFallback;
+  }
+
+  function handleInterceptedImgSrc(img, rawVal) {
+    const val = rawVal == null ? '' : String(rawVal);
+    if (!val || !val.includes('cards.scryfall.io')) {
+      // Non-Scryfall URL (including images.mtgch.com, svgs.scryfall.io, cardback.webp, etc.)
+      if (img.dataset && img.dataset.mtgchOrigSrc && val !== img.dataset.mtgchAppliedSrc) {
+        clearTrackingDataset(img);
+      }
+      return false;
+    }
+
+    if (img.matches && img.matches(NON_CARD_IMG_SELECTOR)) return false;
+
+    const parsed = parseScryfallUrl(val);
+    if (!parsed) return false;
+
+    // Record original Scryfall URL & metadata
+    if (img.dataset.mtgchOrigSrc !== val) {
+      img.dataset.mtgchOrigSrc = val;
+      img.dataset.mtgchCardId = parsed.id;
+      img.dataset.mtgchSide = parsed.side;
+      img.dataset.mtgchSize = parsed.size;
+      delete img.dataset.mtgchAppliedSrc;
+      delete img.dataset.mtgchFailedSrc;
+    }
+
+    if (!shouldInterceptNetwork()) return false;
+
+    // Fast path: already cached in memory -> swap synchronously before any Scryfall request!
+    const mem = memCache.get(parsed.id);
+    if (isRecordFresh(mem)) {
+      const targetUrl = selectTargetUrl(mem, parsed.side, parsed.size, isZoomPopupImg(img), val);
+      if (targetUrl && targetUrl !== val && img.dataset.mtgchFailedSrc !== targetUrl) {
+        applyResolvedUrl(img, targetUrl);
+        return true;
+      }
+      return false;
+    }
+
+    // If cooling down after a transient error, don't stall; let original URL load
+    const cd = cooldownUntil.get(parsed.id);
+    if (cd && Date.now() < cd) return false;
+
+    // Defer setting src until MTGCH batch resolves (~200ms) so browser never hangs on blocked cards.scryfall.io!
+    trackPendingImg(parsed.id, img);
+    enqueueCardId(parsed.id, isHighPriorityImg(img));
+    return true;
+  }
+
+  function clearTrackingDataset(img) {
+    delete img.dataset.mtgchOrigSrc;
+    delete img.dataset.mtgchCardId;
+    delete img.dataset.mtgchSide;
+    delete img.dataset.mtgchSize;
+    delete img.dataset.mtgchAppliedSrc;
+    delete img.dataset.mtgchFailedSrc;
+  }
+
+  // =========================================================================
+  // 3. IndexedDB + Memory Cache Layer
   // =========================================================================
   const memCache = new Map(); // scryfallId -> CacheRecord
   const cooldownUntil = new Map(); // scryfallId -> timestamp (transient failures only)
@@ -187,7 +341,7 @@
   }
 
   // =========================================================================
-  // 3. Paced HTTP Client (GM_xmlhttpRequest) with 429 Auto-Retry
+  // 4. Paced HTTP Client (GM_xmlhttpRequest) with 429 Auto-Retry
   // =========================================================================
   function gmGetJsonRaw(url) {
     return new Promise((resolve, reject) => {
@@ -233,7 +387,7 @@
   let globalBackoffUntil = 0;
   let consecutive429 = 0;
   let httpTimer = null;
-  const httpQueue = []; // Array<{ url, priority, retries, resolve }>
+  const httpQueue = [];
 
   function refillTokens() {
     const now = Date.now();
@@ -323,7 +477,7 @@
   }
 
   // =========================================================================
-  // 4. MTGCH Parsing (Images + Chinese Rules Text) & Batch Resolution
+  // 5. MTGCH Parsing (Chinese Images + SF Mirror + Chinese Rules Text)
   // =========================================================================
   function pickUris(obj) {
     if (!obj || typeof obj !== 'object') return null;
@@ -338,6 +492,21 @@
     return typeof url === 'string' && url.includes('/zhs/');
   }
 
+  function isMtgchMirrorUrl(url) {
+    return typeof url === 'string' && url.includes('images.mtgch.com/');
+  }
+
+  function pickMirrorUris(obj, fallbackSingleUrl) {
+    const picked = pickUris(obj);
+    if (picked && isMtgchMirrorUrl(picked.normal || picked.large || picked.small)) {
+      return picked;
+    }
+    if (isMtgchMirrorUrl(fallbackSingleUrl)) {
+      return { small: fallbackSingleUrl, normal: fallbackSingleUrl, large: fallbackSingleUrl };
+    }
+    return null;
+  }
+
   function extractFaceText(face) {
     if (!face || typeof face !== 'object') return null;
     const name = (face.name_atomic || face.name_zhs || '').trim();
@@ -349,16 +518,18 @@
 
   function extractFacesFromResultItem(item) {
     if (!item || typeof item !== 'object') {
-      return { front: null, back: null, face0Text: null, face1Text: null };
+      return { front: null, back: null, sfFront: null, sfBack: null, face0Text: null, face1Text: null };
     }
 
     let front = pickUris(item.zhs_image_uris);
     if (!front && isZhsUrl(item.zhs_image_url)) {
       front = { small: item.zhs_image_url, normal: item.zhs_image_url, large: item.zhs_image_url };
     }
+    const sfFront = pickMirrorUris(item.image_uris, item.image_url);
     const face0Text = extractFaceText(item);
 
     let back = null;
+    let sfBack = null;
     let face1Text = null;
     if (Array.isArray(item.other_faces) && item.other_faces.length > 0) {
       const f1 = item.other_faces[0];
@@ -367,11 +538,12 @@
         if (!back && isZhsUrl(f1.zhs_image_url)) {
           back = { small: f1.zhs_image_url, normal: f1.zhs_image_url, large: f1.zhs_image_url };
         }
+        sfBack = pickMirrorUris(f1.image_uris, f1.image_url);
         face1Text = extractFaceText(f1);
       }
     }
 
-    return { front, back, face0Text, face1Text };
+    return { front, back, sfFront, sfBack, face0Text, face1Text };
   }
 
   function findZhsInVersions(versions, isDfc) {
@@ -407,6 +579,8 @@
         exactBack: null,
         fallbackFront: null,
         fallbackBack: null,
+        sfFront: null,
+        sfBack: null,
         face0Text: null,
         face1Text: null,
         cardName: '',
@@ -425,6 +599,8 @@
     const f1 = Array.isArray(data.faces) ? data.faces[1] : null;
     const exactFront = f0 ? pickUris(f0.zhs_image_uris) : null;
     const exactBack = f1 ? pickUris(f1.zhs_image_uris) : null;
+    const sfFront = f0 ? pickMirrorUris(f0.image_uris, null) : null;
+    const sfBack = f1 ? pickMirrorUris(f1.image_uris, null) : null;
     const face0Text = extractFaceText(f0);
     const face1Text = extractFaceText(f1);
     let { fallbackFront, fallbackBack } = findZhsInVersions(data.versions, isDfc);
@@ -438,7 +614,9 @@
       }
     }
 
-    const hasAny = Boolean(exactFront || exactBack || fallbackFront || fallbackBack || face0Text || face1Text);
+    const hasAny = Boolean(
+      exactFront || exactBack || fallbackFront || fallbackBack || sfFront || sfBack || face0Text || face1Text
+    );
     return {
       id: scryfallId,
       status: hasAny ? 'ok' : 'none',
@@ -446,6 +624,8 @@
       exactBack,
       fallbackFront,
       fallbackBack,
+      sfFront,
+      sfBack,
       face0Text,
       face1Text,
       cardName: data.primary_name || face0Text?.name || f0?.name || '',
@@ -556,6 +736,8 @@
             memCache.set(id, rec);
             recordsToSave.push(rec);
             applyRecordToMatchingElements(id, rec);
+          } else {
+            releasePendingImagesToOriginal(id);
           }
           inFlightIds.delete(id);
         }
@@ -573,7 +755,7 @@
 
       const draftById = new Map();
       const missingIds = [];
-      const oracleFallbackNeeded = new Map(); // oracleId -> Set<scryfallId>
+      const oracleFallbackNeeded = new Map();
 
       for (const id of ids) {
         const item = byId.get(id);
@@ -583,7 +765,8 @@
         }
 
         const isDfc = Boolean(item.is_double_faced) || (Array.isArray(item.other_faces) && item.other_faces.length > 0);
-        const { front: exactFront, back: exactBack, face0Text, face1Text } = extractFacesFromResultItem(item);
+        const { front: exactFront, back: exactBack, sfFront, sfBack, face0Text, face1Text } =
+          extractFacesFromResultItem(item);
         const oracleId = typeof item.oracle_id === 'string' ? item.oracle_id.toLowerCase() : '';
 
         const draft = {
@@ -594,6 +777,8 @@
           exactBack,
           fallbackFront: null,
           fallbackBack: null,
+          sfFront,
+          sfBack,
           face0Text,
           face1Text,
           cardName: face0Text?.name || item.name || '',
@@ -609,6 +794,8 @@
             exactBack,
             fallbackFront: null,
             fallbackBack: null,
+            sfFront,
+            sfBack,
             face0Text,
             face1Text,
             cardName: draft.cardName,
@@ -655,7 +842,14 @@
       // Finalize remaining drafts
       for (const [id, draft] of draftById.entries()) {
         const hasAny = Boolean(
-          draft.exactFront || draft.exactBack || draft.fallbackFront || draft.fallbackBack || draft.face0Text || draft.face1Text
+          draft.exactFront ||
+            draft.exactBack ||
+            draft.fallbackFront ||
+            draft.fallbackBack ||
+            draft.sfFront ||
+            draft.sfBack ||
+            draft.face0Text ||
+            draft.face1Text
         );
         const rec = {
           id,
@@ -664,6 +858,8 @@
           exactBack: draft.exactBack,
           fallbackFront: draft.fallbackFront,
           fallbackBack: draft.fallbackBack,
+          sfFront: draft.sfFront,
+          sfBack: draft.sfBack,
           face0Text: draft.face0Text,
           face1Text: draft.face1Text,
           cardName: draft.cardName,
@@ -675,13 +871,15 @@
         applyRecordToMatchingElements(id, rec);
       }
 
-      // Step 3: For IDs not returned by /api/v2/result (e.g. official ZHS Scryfall UUIDs or extras), check /api/v2/card
+      // Step 3: For IDs not returned by /api/v2/result, check /api/v2/card
       for (const id of missingIds) {
         const rec = await fetchSingleCardFallback(id, priority);
         if (rec) {
           memCache.set(id, rec);
           recordsToSave.push(rec);
           applyRecordToMatchingElements(id, rec);
+        } else {
+          releasePendingImagesToOriginal(id);
         }
         inFlightIds.delete(id);
       }
@@ -694,6 +892,7 @@
           cooldownUntil.set(id, Date.now() + 10000);
           inFlightIds.delete(id);
         }
+        releasePendingImagesToOriginal(id);
       }
     } finally {
       updateUIStats();
@@ -701,7 +900,7 @@
   }
 
   // =========================================================================
-  // 5. Image Inspection & Replacement
+  // 6. Image Resolution & Replacement
   // =========================================================================
   let isBackquotePeeking = false;
   let replacedOnPage = 0;
@@ -713,18 +912,13 @@
     if (!m) return null;
     return {
       size: m[1].toLowerCase(),
-      side: m[2].toLowerCase(), // 'front' | 'back'
+      side: m[2].toLowerCase(),
       id: m[3].toLowerCase(),
     };
   }
 
-  function selectChineseUrl(rec, side, origSize, isZoomPopup) {
-    if (!rec || rec.status !== 'ok') return null;
-    const exactUris = side === 'back' ? rec.exactBack : rec.exactFront;
-    const fallbackUris = side === 'back' ? rec.fallbackBack : rec.fallbackFront;
-    const uris = exactUris || (settings.allowFallback ? fallbackUris : null);
+  function pickSizeFromUris(uris, origSize, isZoomPopup) {
     if (!uris) return null;
-
     if (settings.quality === 'large' || isZoomPopup) {
       return uris.large || uris.normal || uris.small;
     }
@@ -735,11 +929,42 @@
     return uris.normal || uris.large || uris.small;
   }
 
+  function selectTargetUrl(rec, side, origSize, isZoomPopup, origSrc) {
+    if (!rec || rec.status !== 'ok') return origSrc;
+
+    const sfUris = side === 'back' ? rec.sfBack : rec.sfFront;
+
+    // If disabled or peeking English: use MTGCH English mirror when mirrorFallback is ON
+    if (!settings.enabled || isBackquotePeeking) {
+      if (settings.mirrorFallback && sfUris) {
+        return pickSizeFromUris(sfUris, origSize, isZoomPopup) || origSrc;
+      }
+      return origSrc;
+    }
+
+    const exactUris = side === 'back' ? rec.exactBack : rec.exactFront;
+    const fallbackUris = side === 'back' ? rec.fallbackBack : rec.fallbackFront;
+    const zhsUris = exactUris || (settings.allowFallback ? fallbackUris : null);
+
+    if (zhsUris) {
+      return pickSizeFromUris(zhsUris, origSize, isZoomPopup) || origSrc;
+    }
+
+    // No Chinese image available -> use MTGCH English mirror (/sf/) to avoid blocked Scryfall CDN
+    if (settings.mirrorFallback && sfUris) {
+      return pickSizeFromUris(sfUris, origSize, isZoomPopup) || origSrc;
+    }
+
+    return origSrc;
+  }
+
   function isZoomPopupImg(img) {
-    return Boolean(img.closest && img.closest('.card-popup'));
+    return Boolean(img.isConnected && img.closest && img.closest('.card-popup'));
   }
 
   function isHighPriorityImg(img) {
+    // Detached `new Image()` preloaders (vue-clazy-load) are always high priority!
+    if (!img.isConnected) return true;
     if (img.closest && img.closest('.card-popup, .booster, .booster-card')) return true;
     const rect = img.getBoundingClientRect();
     return rect.width > 0 && rect.top < window.innerHeight + 250 && rect.bottom > -250;
@@ -751,72 +976,99 @@
     img.addEventListener('error', () => {
       const applied = img.dataset.mtgchAppliedSrc;
       const orig = img.dataset.mtgchOrigSrc;
-      if (applied && orig && img.src === applied) {
-        img.dataset.mtgchFailedSrc = applied;
-        img.src = orig;
-        recountReplaced();
+      const id = img.dataset.mtgchCardId;
+      const side = img.dataset.mtgchSide || 'front';
+      const origSize = img.dataset.mtgchSize || 'crop';
+      const current = getRawImgSrc(img);
+      if (!applied || !orig || current !== applied) return;
+
+      img.dataset.mtgchFailedSrc = applied;
+
+      // If /zhs/ image failed, try MTGCH /sf/ mirror before falling back to Scryfall
+      if (applied.includes('/zhs/') && settings.mirrorFallback && id) {
+        const rec = memCache.get(id);
+        const sfUris = rec ? (side === 'back' ? rec.sfBack : rec.sfFront) : null;
+        const sfUrl = pickSizeFromUris(sfUris, origSize, isZoomPopupImg(img));
+        if (sfUrl && sfUrl !== applied) {
+          img.dataset.mtgchAppliedSrc = sfUrl;
+          setRawImgSrc(img, sfUrl);
+          recountReplaced();
+          return;
+        }
       }
+
+      delete img.dataset.mtgchAppliedSrc;
+      setRawImgSrc(img, orig);
+      recountReplaced();
     });
   }
 
-  function applyRecordToImg(img, rec) {
-    if (!img || !img.isConnected) return;
+  function applyResolvedUrl(img, targetUrl) {
+    attachErrorFallback(img);
+    img.referrerPolicy = 'no-referrer';
+    img.dataset.mtgchAppliedSrc = targetUrl;
+    if (getRawImgSrc(img) !== targetUrl) {
+      setRawImgSrc(img, targetUrl);
+    }
+  }
+
+  function applyRecordToImg(img, rec, expectedId) {
+    if (!img) return;
+    if (expectedId && img.dataset.mtgchCardId !== expectedId) return;
     const origSrc = img.dataset.mtgchOrigSrc;
     if (!origSrc) return;
 
     const side = img.dataset.mtgchSide || 'front';
     const origSize = img.dataset.mtgchSize || 'crop';
-    const zhUrl = selectChineseUrl(rec, side, origSize, isZoomPopupImg(img));
+    const targetUrl = selectTargetUrl(rec, side, origSize, isZoomPopupImg(img), origSrc);
 
-    if (!zhUrl || img.dataset.mtgchFailedSrc === zhUrl) {
-      if (img.src !== origSrc) img.src = origSrc;
+    if (!targetUrl || targetUrl === origSrc || img.dataset.mtgchFailedSrc === targetUrl) {
       delete img.dataset.mtgchAppliedSrc;
+      if (getRawImgSrc(img) !== origSrc) {
+        setRawImgSrc(img, origSrc);
+      }
       return;
     }
 
-    if (!settings.enabled || isBackquotePeeking) {
-      if (img.src !== origSrc) img.src = origSrc;
-      return;
-    }
-
-    attachErrorFallback(img);
-    img.referrerPolicy = 'no-referrer';
-    img.dataset.mtgchAppliedSrc = zhUrl;
-    if (img.src !== zhUrl) {
-      img.src = zhUrl;
-    }
+    applyResolvedUrl(img, targetUrl);
   }
 
   function processImg(img) {
     if (!img || img.tagName !== 'IMG') return;
     if (img.matches && img.matches(NON_CARD_IMG_SELECTOR)) return;
 
-    const currentSrc = img.getAttribute('src') || img.src || '';
+    const currentSrc = getRawImgSrc(img);
     const appliedSrc = img.dataset.mtgchAppliedSrc || '';
     const storedOrigSrc = img.dataset.mtgchOrigSrc || '';
 
-    // Already showing our applied Chinese image
-    if (appliedSrc && (currentSrc === appliedSrc || img.src === appliedSrc)) {
-      if (!settings.enabled || isBackquotePeeking) {
-        if (storedOrigSrc) img.src = storedOrigSrc;
+    if (appliedSrc && currentSrc === appliedSrc) {
+      if (!shouldInterceptNetwork()) {
+        if (storedOrigSrc) setRawImgSrc(img, storedOrigSrc);
+        delete img.dataset.mtgchAppliedSrc;
+      }
+      return;
+    }
+
+    // If img was deferred (currentSrc === ''), keep waiting or apply if now cached
+    if (!currentSrc && storedOrigSrc && img.dataset.mtgchCardId) {
+      const mem = memCache.get(img.dataset.mtgchCardId);
+      if (isRecordFresh(mem)) {
+        applyRecordToImg(img, mem, img.dataset.mtgchCardId);
+      } else {
+        trackPendingImg(img.dataset.mtgchCardId, img);
+        enqueueCardId(img.dataset.mtgchCardId, isHighPriorityImg(img));
       }
       return;
     }
 
     const parsed = parseScryfallUrl(currentSrc);
     if (!parsed) {
-      if (storedOrigSrc && currentSrc !== storedOrigSrc) {
-        delete img.dataset.mtgchOrigSrc;
-        delete img.dataset.mtgchCardId;
-        delete img.dataset.mtgchSide;
-        delete img.dataset.mtgchSize;
-        delete img.dataset.mtgchAppliedSrc;
-        delete img.dataset.mtgchFailedSrc;
+      if (storedOrigSrc && currentSrc && currentSrc !== storedOrigSrc) {
+        clearTrackingDataset(img);
       }
       return;
     }
 
-    // Track original Scryfall metadata (also used by Alt CardText translation!)
     if (storedOrigSrc !== currentSrc) {
       img.dataset.mtgchOrigSrc = currentSrc;
       img.dataset.mtgchCardId = parsed.id;
@@ -826,19 +1078,20 @@
       delete img.dataset.mtgchFailedSrc;
     }
 
-    if (!settings.enabled || isBackquotePeeking) return;
+    if (!shouldInterceptNetwork()) return;
 
     const mem = memCache.get(parsed.id);
     if (isRecordFresh(mem)) {
-      applyRecordToImg(img, mem);
+      applyRecordToImg(img, mem, parsed.id);
       return;
     }
 
+    trackPendingImg(parsed.id, img);
     enqueueCardId(parsed.id, isHighPriorityImg(img));
   }
 
   // =========================================================================
-  // 6. Draftmancer Native Alt-Key CardText (.card-text-container) Translation
+  // 7. Draftmancer Native Alt-Key CardText (.card-text-container) Translation
   // =========================================================================
   function symbolToScryfallCode(token) {
     const inner = token.replace(/^\{|\}$/g, '').trim().toUpperCase();
@@ -847,7 +1100,6 @@
   }
 
   function appendTextWithReminder(parent, text) {
-    // Wrap fullwidth parenthetical reminder text （...） in Draftmancer's .oracle-reminder span
     const re = /(（[^）]*）)/g;
     let last = 0;
     let m;
@@ -909,12 +1161,9 @@
   }
 
   function resolveCardContextForTextBox(textBox) {
-    // CardText and <img> are siblings inside <clazy-load> (.loaded / .flip-front / .flip-back / .card-individual-image)
-    // or inside .carousel-item.related-card.
     const slot = textBox.closest('.card-individual-image, .flip-front, .flip-back, .related-card, .loaded');
     let img = slot ? slot.querySelector('img[data-mtgch-card-id]') : null;
     if (!img && slot) {
-      // Fallback: maybe img hasn't been processed yet
       const candidate = slot.querySelector('img:not(.mana-symbol):not(.mana-icon)');
       if (candidate) {
         processImg(candidate);
@@ -930,15 +1179,12 @@
     const id = img.dataset.mtgchCardId;
     let faceIdx = img.dataset.mtgchSide === 'back' ? 1 : 0;
 
-    // Special case from Draftmancer CardImage.vue: .fixed-layout.layout-flip renders two
-    // .card-individual-image elements with the same Scryfall ID (index 0 = top face, index 1 = flipped face).
     const flipLayout = textBox.closest('.fixed-layout.layout-flip');
     if (flipLayout) {
       const individual = textBox.closest('.card-individual-image');
       if (individual) {
         const siblings = Array.from(flipLayout.querySelectorAll(':scope > .card-individual-image'));
-        const idx = siblings.indexOf(individual);
-        if (idx === 1) faceIdx = 1;
+        if (siblings.indexOf(individual) === 1) faceIdx = 1;
       }
     }
 
@@ -1014,6 +1260,7 @@
   }
 
   function scanAllCardTextBoxes() {
+    if (!document.body) return;
     const boxes = document.querySelectorAll('.card-text-container .card-text');
     for (const box of boxes) {
       translateCardTextBox(box);
@@ -1021,17 +1268,31 @@
   }
 
   function applyRecordToMatchingElements(scryfallId, rec) {
-    const imgs = document.querySelectorAll(`img[data-mtgch-card-id="${scryfallId}"]`);
-    for (const img of imgs) {
-      applyRecordToImg(img, rec);
+    // 1. Resolve detached vue-clazy-load preloaders first so Draftmancer mounts <img> immediately!
+    const pendingSet = pendingImgsById.get(scryfallId);
+    if (pendingSet) {
+      pendingImgsById.delete(scryfallId);
+      for (const img of pendingSet) {
+        applyRecordToImg(img, rec, scryfallId);
+      }
     }
-    if (settings.translateAltText) {
-      scanAllCardTextBoxes();
+
+    // 2. Also update any connected DOM <img> elements
+    if (document.body) {
+      const imgs = document.querySelectorAll(`img[data-mtgch-card-id="${scryfallId}"]`);
+      for (const img of imgs) {
+        applyRecordToImg(img, rec, scryfallId);
+      }
+      if (settings.translateAltText) {
+        scanAllCardTextBoxes();
+      }
     }
+
     recountReplaced();
   }
 
   function scanAllImages() {
+    if (!document.body) return;
     const imgs = document.querySelectorAll('img');
     for (const img of imgs) {
       processImg(img);
@@ -1041,21 +1302,24 @@
   }
 
   function reapplyAllTrackedElements() {
+    if (!document.body) return;
     const imgs = document.querySelectorAll('img[data-mtgch-orig-src]');
     for (const img of imgs) {
       const orig = img.dataset.mtgchOrigSrc;
       const id = img.dataset.mtgchCardId;
       if (!orig || !id) continue;
 
-      if (!settings.enabled || isBackquotePeeking) {
-        if (img.src !== orig) img.src = orig;
+      if (!shouldInterceptNetwork()) {
+        delete img.dataset.mtgchAppliedSrc;
+        if (getRawImgSrc(img) !== orig) setRawImgSrc(img, orig);
         continue;
       }
 
       const mem = memCache.get(id);
       if (isRecordFresh(mem)) {
-        applyRecordToImg(img, mem);
+        applyRecordToImg(img, mem, id);
       } else {
+        trackPendingImg(id, img);
         enqueueCardId(id, isHighPriorityImg(img));
       }
     }
@@ -1065,13 +1329,14 @@
 
   let recountTimer = null;
   function recountReplaced() {
-    if (recountTimer) return;
+    if (!document.body || recountTimer) return;
     recountTimer = setTimeout(() => {
       recountTimer = null;
       const tracked = document.querySelectorAll('img[data-mtgch-orig-src]');
       let replaced = 0;
       for (const img of tracked) {
-        if (img.dataset.mtgchAppliedSrc && img.src === img.dataset.mtgchAppliedSrc) {
+        const applied = img.dataset.mtgchAppliedSrc;
+        if (applied && getRawImgSrc(img) === applied && applied.includes('images.mtgch.com/')) {
           replaced += 1;
         }
       }
@@ -1082,7 +1347,7 @@
   }
 
   // =========================================================================
-  // 7. DOM MutationObserver, Safety Sweep & Backquote Peek Shortcut
+  // 8. DOM MutationObserver, Safety Sweep & Backquote Peek Shortcut
   // =========================================================================
   const domObserver = new MutationObserver((mutations) => {
     let sawCardText = false;
@@ -1143,22 +1408,21 @@
     window.addEventListener('blur', endPeek);
   }
 
-  // Lightweight periodic sweep to catch any async Vue clazy-load or language changes
   function startSafetySweep() {
     setInterval(() => {
-      if (!settings.enabled || isBackquotePeeking) return;
+      if (!shouldInterceptNetwork() || isBackquotePeeking) return;
       const imgs = document.querySelectorAll('img[src*="cards.scryfall.io"]');
       for (const img of imgs) {
         processImg(img);
       }
-      if (settings.translateAltText) {
+      if (settings.enabled && settings.translateAltText) {
         scanAllCardTextBoxes();
       }
     }, 1200);
   }
 
   // =========================================================================
-  // 8. Compact Floating Control Panel (Shadow DOM isolated)
+  // 9. Compact Floating Control Panel (Shadow DOM isolated)
   // =========================================================================
   let uiRefs = null;
 
@@ -1196,7 +1460,7 @@
         .badge.show { display: inline-block; }
 
         .panel {
-          display: none; width: 292px; padding: 14px;
+          display: none; width: 298px; padding: 14px;
           border-radius: 12px;
           border: 1px solid rgba(255,255,255,0.14);
           background: rgba(17, 21, 30, 0.96); color: #e5e7eb;
@@ -1250,12 +1514,17 @@
         <div class="panel" id="panel">
           <div class="title">
             <span>Draftmancer 中文卡图</span>
-            <small>v1.0.0 · MTGCH</small>
+            <small>v1.1.0 · MTGCH</small>
           </div>
 
           <div class="row">
             <label for="opt-enabled">启用中文卡图替换</label>
             <input type="checkbox" id="opt-enabled" />
+          </div>
+
+          <div class="row">
+            <label for="opt-mirror" title="拦截 cards.scryfall.io 预加载，无中文图或看英文时自动走 MTGCH 英文图床镜像（解决大陆直连加载不出卡图）">大陆直连镜像加速 (全走 MTGCH)</label>
+            <input type="checkbox" id="opt-mirror" />
           </div>
 
           <div class="row">
@@ -1277,12 +1546,12 @@
           </div>
 
           <div class="row">
-            <label for="opt-peek">按住 <kbd>\`</kbd> 键临时看原图</label>
+            <label for="opt-peek">按住 <kbd>\`</kbd> 键临时看英文图</label>
             <input type="checkbox" id="opt-peek" />
           </div>
 
           <div class="stats">
-            <div><b id="st-replaced">0/0</b><span>本页已替换</span></div>
+            <div><b id="st-replaced">0/0</b><span>本页已加速/换图</span></div>
             <div><b id="st-cached">0</b><span>本地已缓存</span></div>
             <div><b id="st-queue">0</b><span>查询中</span></div>
           </div>
@@ -1292,7 +1561,7 @@
             <button class="btn danger" id="btn-clear">清空缓存</button>
           </div>
 
-          <div class="hint">右键/中键放大自动用高清图；按住 <kbd>Alt</kbd> 看中文纯文本；按住 <kbd>\`</kbd> 看英文原图。</div>
+          <div class="hint">右键/中键放大自动用高清图；按住 <kbd>Alt</kbd> 看中文纯文本；按住 <kbd>\`</kbd> 看英文图。</div>
         </div>
 
         <button class="fab" id="fab" title="点击打开 Draftmancer 中文卡图设置">
@@ -1307,12 +1576,14 @@
     const panel = $('panel');
     const fab = $('fab');
     const optEnabled = $('opt-enabled');
+    const optMirror = $('opt-mirror');
     const optAltText = $('opt-alt-text');
     const optFallback = $('opt-fallback');
     const optQuality = $('opt-quality');
     const optPeek = $('opt-peek');
 
     optEnabled.checked = settings.enabled;
+    optMirror.checked = settings.mirrorFallback;
     optAltText.checked = settings.translateAltText;
     optFallback.checked = settings.allowFallback;
     optQuality.value = settings.quality;
@@ -1326,7 +1597,14 @@
     optEnabled.addEventListener('change', () => {
       saveSettings({ enabled: optEnabled.checked });
       reapplyAllTrackedElements();
-      if (settings.enabled) scanAllImages();
+      if (shouldInterceptNetwork()) scanAllImages();
+      updateUIStats();
+    });
+
+    optMirror.addEventListener('change', () => {
+      saveSettings({ mirrorFallback: optMirror.checked });
+      reapplyAllTrackedElements();
+      if (shouldInterceptNetwork()) scanAllImages();
       updateUIStats();
     });
 
@@ -1366,12 +1644,12 @@
         const orig = img.dataset.mtgchOrigSrc;
         delete img.dataset.mtgchAppliedSrc;
         delete img.dataset.mtgchFailedSrc;
-        if (orig) img.src = orig;
+        if (orig) setRawImgSrc(img, orig);
       }
       const boxes = document.querySelectorAll('.card-text-container .card-text');
       for (const box of boxes) restoreCardTextBox(box);
       recountReplaced();
-      if (settings.enabled) scanAllImages();
+      if (shouldInterceptNetwork()) scanAllImages();
     });
 
     uiRefs = {
@@ -1393,7 +1671,7 @@
     const pending = inFlightIds.size;
 
     uiRefs.fabDot.className = 'dot' + (isBackquotePeeking ? ' peek' : active ? '' : ' off');
-    uiRefs.fabLabel.textContent = isBackquotePeeking ? 'EN(预览)' : active ? '中' : 'EN';
+    uiRefs.fabLabel.textContent = isBackquotePeeking ? 'EN(预览)' : active ? '中' : settings.mirrorFallback ? 'EN(镜像)' : 'EN';
     uiRefs.fabBadge.textContent = String(pending);
     uiRefs.fabBadge.className = 'badge' + (pending > 0 ? ' show' : '');
 
@@ -1408,7 +1686,7 @@
     GM_registerMenuCommand('切换中文卡图开关', () => {
       saveSettings({ enabled: !settings.enabled });
       reapplyAllTrackedElements();
-      if (settings.enabled) scanAllImages();
+      if (shouldInterceptNetwork()) scanAllImages();
       updateUIStats();
     });
     GM_registerMenuCommand('清空中文卡图本地缓存', () => {
@@ -1417,9 +1695,13 @@
   }
 
   // =========================================================================
-  // 9. Bootstrap
+  // 10. Bootstrap
   // =========================================================================
-  function init() {
+  // Install src interceptors IMMEDIATELY at document-start before Draftmancer's vue-clazy-load runs!
+  installImageInterceptors();
+
+  function initDOM() {
+    if (!document.body) return;
     createFloatingUI();
     registerMenuCommands();
     setupBackquotePeek();
@@ -1436,9 +1718,9 @@
     startSafetySweep();
   }
 
-  if (document.body) {
-    init();
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', initDOM, { once: true });
   } else {
-    window.addEventListener('DOMContentLoaded', init, { once: true });
+    initDOM();
   }
 })();
